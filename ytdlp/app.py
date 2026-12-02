@@ -244,7 +244,7 @@ def postprocessor_hook(d):
             status="processing",
             message=f"{action} {index}/{count}: {title}" if count > 1 else f"{action}: {title}",
         )
-    elif d["status"] == "finished" and d.get("postprocessor") == "MoveFilesAfterDownload":
+    elif d["status"] == "finished" and d.get("postprocessor") == "MoveFiles":
         with progress.lock:
             progress.data["completed"] += 1
         progress.update(
@@ -263,6 +263,7 @@ def build_download_opts(media_type, target_dir):
         'progress_hooks': [progress_hook],
         'postprocessor_hooks': [postprocessor_hook],
         'logger': ProgressLogger(),
+        'noprogress': True,
         # Same as the CLI default: skip unavailable playlist items, keep going.
         'ignoreerrors': 'only_download',
     })
