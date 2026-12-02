@@ -195,11 +195,15 @@ def progress_hook(d):
         total = d.get("total_bytes") or d.get("total_bytes_estimate")
         done = d.get("downloaded_bytes") or 0
         item_percent = done * 100.0 / total if total else 0.0
+        media_type = progress.snapshot()["media_type"]
+        if media_type == "audio":
+            # Converting to mp3 takes a while too; it gets the remaining 30%.
+            item_percent *= 0.7
         # Video+audio formats are fetched one after the other and then merged;
         # show them as a single bar (video ~90%, audio ~10%).
-        if info.get("requested_formats") is None and info.get("acodec") == "none":
+        elif info.get("acodec") == "none":
             item_percent *= 0.9
-        elif info.get("requested_formats") is None and info.get("vcodec") == "none" and progress.snapshot()["media_type"] == "video":
+        elif info.get("vcodec") == "none":
             item_percent = 90 + item_percent * 0.1
         speed = d.get("speed")
         progress.update(
@@ -217,13 +221,17 @@ def progress_hook(d):
             message=f"Downloading {index}/{count}: {title}" if count > 1 else f"Downloading: {title}",
         )
     elif d["status"] == "finished":
+        if info.get("acodec") == "none":
+            return  # video-only part; the audio part follows
+        item_percent = 70 if progress.snapshot()["media_type"] == "audio" else 100
         progress.update(
             force=True,
             status="processing",
             title=title,
             item=index,
             items=count,
-            item_percent=100,
+            item_percent=item_percent,
+            percent=round(overall_percent(index, count, item_percent), 1),
             speed=None,
             eta=None,
             message=f"Processing {index}/{count}: {title}" if count > 1 else f"Processing: {title}",
