@@ -255,12 +255,17 @@ def postprocessor_hook(d):
     elif d["status"] == "finished" and d.get("postprocessor") == "MoveFiles":
         with progress.lock:
             progress.data["completed"] += 1
+        title = info.get("title")
         progress.update(
             force=True,
+            status="processing",
+            title=title,
+            playlist=info.get("playlist_title") or info.get("playlist"),
             item=index,
             items=count,
             item_percent=100,
             percent=round(overall_percent(index, count, 100), 1),
+            message=f"Saved {index}/{count}: {title}" if count > 1 else f"Saved: {title}",
         )
 
 

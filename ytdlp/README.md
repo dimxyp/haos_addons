@@ -7,6 +7,7 @@ This is a lightweight Flask-based add-on for Home Assistant using [`yt-dlp`](htt
 - ✅ Download **YouTube videos** as `.mp4`
 - ✅ Download **YouTube audio** as `.mp3`
 - ✅ Stream **YouTube audio directly to media_player** (e.g., Google Nest Mini)
+- ✅ Live **download progress** in the `sensor.ytdlp_download` entity (playlists included)
 
 ---
 
@@ -38,6 +39,101 @@ rest_command:
 - media_type: either "video" or "audio"
 
 📂 Downloaded files are saved to /media/ytdowns/video/ or /media/ytdowns/audio/ accordingly.
+
+Downloads run in the background: the call returns `202 {"status": "queued", ...}` immediately and
+further requests are queued and processed one at a time.
+
+### 📊 Download progress (`sensor.ytdlp_download`)
+
+The add-on pushes its progress to Home Assistant (through the Supervisor API) as
+`sensor.ytdlp_download`. The state is the overall percentage (`0`-`100`, across all playlist items);
+the attributes hold the details:
+
+| Attribute | Example |
+|-----------|---------|
+| `status` | `idle`, `extracting`, `downloading`, `processing`, `finished`, `error` |
+| `message` | `Downloading 2/3: <title>`, `Converting to mp3 1/3: <title>`, `Done: 2 saved, 1 failed` |
+| `title` / `playlist` | current video / playlist title |
+| `item` / `items` | position in the playlist (`2` / `3`) |
+| `item_percent` | progress of the current item |
+| `downloaded` / `total` / `speed` / `eta` | `18.4 MB` / `42.0 MB` / `3.2 MB/s` / `0:07` |
+| `completed` / `failed` / `errors` | counters and the last 5 error messages |
+| `queued` | jobs waiting after the current one |
+
+The same data is available at `GET http://<add-on-ip>:5903/status`.
+
+> The entity is not stored by Home Assistant; after an HA restart it reappears when the add-on
+> publishes its next update (the add-on also publishes `idle` when it starts).
+
+Progress row for the downloader card below (needs [button-card](https://github.com/custom-cards/button-card));
+add it as the last entry of the `entities` card. It stays hidden while the add-on is idle:
+
+```yaml
+- type: custom:button-card
+  entity: sensor.ytdlp_download
+  show_name: false
+  show_icon: false
+  show_state: false
+  show_label: false
+  tap_action:
+    action: more-info
+  extra_styles: >-
+    @keyframes ytdl-stripes { from { background-position: 0 0; } to { background-position: 28px 0; } }
+  styles:
+    card:
+      - background: none
+      - box-shadow: none
+      - border: none
+      - padding: 0 0 4px 0
+      - overflow: visible
+    grid:
+      - grid-template-areas: '"info"'
+      - grid-template-columns: 1fr
+    custom_fields:
+      info:
+        - justify-self: stretch
+        - text-align: left
+        - width: 100%
+  custom_fields:
+    info: |
+      [[[
+      var a = entity ? entity.attributes : {};
+      var st = a.status || 'idle';
+      if (st === 'idle') return '';
+      var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'}[c]; }); };
+      var pct = Math.max(0, Math.min(100, Number(entity.state) || 0));
+      var colors = {queued: 'var(--secondary-text-color)', extracting: 'var(--info-color, #039be5)', downloading: 'var(--primary-color)', processing: 'var(--warning-color, #ff9800)', finished: 'var(--success-color, #43a047)', error: 'var(--error-color, #db4437)'};
+      var labels = {queued: 'Queued', extracting: 'Fetching info', downloading: 'Downloading', processing: 'Processing', finished: 'Done', error: 'Failed'};
+      var c = colors[st] || 'var(--primary-color)';
+      var busy = st === 'extracting' || st === 'processing';
+      var width = st === 'extracting' ? 100 : (st === 'error' && !a.completed ? 100 : pct);
+      var fill = busy ? 'repeating-linear-gradient(45deg, rgba(255,255,255,.28) 0 10px, transparent 10px 20px) ' + c + ';animation:ytdl-stripes 1s linear infinite;background-size:28px 28px' : c;
+      var head = labels[st] || st;
+      if (st === 'processing' && a.message) head = a.message.split(':')[0];
+      else if (a.items > 1) head += ' ' + a.item + '/' + a.items;
+      if (st === 'finished' || st === 'error') head = a.message || head;
+      var title = (st === 'finished' || st === 'error') ? (a.playlist || (a.items > 1 ? '' : a.title) || '') : (a.title || a.playlist || '');
+      var meta = [];
+      if (st === 'downloading') {
+        if (a.downloaded && a.total) meta.push(a.downloaded + ' / ' + a.total);
+        if (a.speed) meta.push(a.speed);
+        if (a.eta) meta.push('ETA ' + a.eta);
+      }
+      if (a.queued) meta.push('+' + a.queued + ' queued');
+      var err = '';
+      if (a.errors && a.errors.length && (st === 'finished' || st === 'error')) {
+        err = '<div style="margin-top:4px;font-size:11px;color:var(--error-color,#db4437);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="' + esc(a.errors.join(' | ')) + '">⚠ ' + esc(a.errors[a.errors.length - 1]) + '</div>';
+      }
+      return '<div style="display:flex;align-items:baseline;gap:8px;font-size:13px;line-height:18px">'
+        + '<span style="color:' + c + ';font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0">' + esc(head) + '</span>'
+        + '<span style="color:var(--primary-text-color);font-variant-numeric:tabular-nums;font-weight:500">' + (st === 'extracting' ? '' : Math.round(pct) + '%') + '</span></div>'
+        + (title ? '<div style="font-size:12px;color:var(--secondary-text-color);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px">' + esc(title) + '</div>' : '')
+        + '<div style="height:6px;border-radius:3px;background:var(--divider-color, rgba(127,127,127,.25));overflow:hidden;margin-top:6px">'
+        + '<div style="height:100%;width:' + width + '%;border-radius:3px;background:' + fill + ';transition:width .6s ease"></div></div>'
+        + (meta.length ? '<div style="font-size:11px;color:var(--secondary-text-color);margin-top:4px;font-variant-numeric:tabular-nums">' + esc(meta.join(' · ')) + '</div>' : '')
+        + err;
+      ]]]
+```
 
 
 
