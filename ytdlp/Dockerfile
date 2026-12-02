@@ -14,8 +14,8 @@ RUN curl -fsSL https://deno.land/install.sh | sh -s -- -y \
 ENV PATH="/usr/local/bin:${PATH}"
 
 # Install yt-dlp and Flask
-RUN pip install --no-cache-dir -U yt-dlp flask
-
+#RUN pip install --no-cache-dir -U yt-dlp flask
+RUN pip install --no-cache-dir -U "yt-dlp[default]>=2026.11.23" flask
 # Create working directory
 WORKDIR /app
 
