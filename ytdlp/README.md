@@ -62,8 +62,8 @@ the attributes hold the details:
 
 The same data is available at `GET http://<add-on-ip>:5903/status`.
 
-> The entity is not stored by Home Assistant; after an HA restart it reappears when the add-on
-> publishes its next update (the add-on also publishes `idle` when it starts).
+> The entity is not stored by Home Assistant; the add-on checks every 30 seconds and recreates it
+> after an HA restart.
 
 Progress row for the downloader card below (needs [button-card](https://github.com/custom-cards/button-card));
 add it as the last entry of the `entities` card. It stays hidden while the add-on is idle:

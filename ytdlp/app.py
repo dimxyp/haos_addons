@@ -354,22 +354,23 @@ def worker():
             jobs.task_done()
 
 
-def publish_initial_state():
-    # HA may still be starting together with the add-on; retry for a while.
-    for _ in range(30):
-        if SUPERVISOR_TOKEN:
-            try:
-                r = requests.get(
-                    "http://supervisor/core/api/",
-                    headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
-                    timeout=5,
-                )
-                if r.ok:
-                    progress.update(force=True)
-                    return
-            except requests.RequestException:
-                pass
-        time.sleep(10)
+def keep_sensor_published():
+    # The sensor is not restored by Home Assistant, so recreate it whenever it
+    # is missing (add-on start, HA restart).
+    if not SUPERVISOR_TOKEN:
+        return
+    while True:
+        try:
+            r = requests.get(
+                HA_STATES_URL,
+                headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
+                timeout=5,
+            )
+            if r.status_code == 404:
+                progress.update(force=True)
+        except requests.RequestException:
+            pass
+        time.sleep(30)
 
 
 @app.route('/download', methods=['POST'])
@@ -446,5 +447,5 @@ def index():
 
 if __name__ == '__main__':
     threading.Thread(target=worker, daemon=True).start()
-    threading.Thread(target=publish_initial_state, daemon=True).start()
+    threading.Thread(target=keep_sensor_published, daemon=True).start()
     app.run(host='0.0.0.0', port=5903)
