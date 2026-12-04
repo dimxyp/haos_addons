@@ -1,6 +1,9 @@
 from flask import Flask, request, jsonify
+import json
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -9,7 +12,29 @@ import uuid
 #versions on HA
 import importlib.metadata
 import requests
-import yt_dlp
+
+OPTIONS_FILE = "/data/options.json"
+
+
+def load_options():
+    try:
+        with open(OPTIONS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+OPTIONS = load_options()
+
+# YouTube changes often and old yt-dlp releases stop working; refresh it on
+# every start unless disabled in the add-on options. Must run before import.
+if OPTIONS.get("update_ytdlp_on_start", True):
+    print("Updating yt-dlp...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-q", "-U", "yt-dlp[default]"],
+                   check=False)
+
+import yt_dlp  # noqa: E402
+from yt_dlp.utils import DownloadCancelled  # noqa: E402
 
 flask_version = importlib.metadata.version("flask")
 ytdlp_version = yt_dlp.version.__version__
@@ -24,9 +49,18 @@ MEDIA_PATH = "/media"
 # Download progress is pushed to this Home Assistant entity through the
 # Supervisor proxy (needs `homeassistant_api: true` in config.yaml).
 HA_SENSOR = os.environ.get("YTDLP_SENSOR", "sensor.ytdlp_download")
-HA_STATES_URL = f"http://supervisor/core/api/states/{HA_SENSOR}"
+HA_API = "http://supervisor/core/api"
+HA_STATES_URL = f"{HA_API}/states/{HA_SENSOR}"
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN")
 PUSH_INTERVAL = 1.0
+RECENT_MAX = 5
+
+PORT = int(OPTIONS.get("port", 5903))
+DEFAULT_SUBFOLDER = OPTIONS.get("subfolder", "ytdowns")
+VIDEO_QUALITY = str(OPTIONS.get("video_quality", "best"))
+
+# Set by POST /cancel; checked from the yt-dlp hooks of the running job.
+cancel_event = threading.Event()
 
 # Common yt-dlp options: use Deno as JS runtime plus the GitHub-hosted
 # remote components (EJS challenge solver script) so YouTube extraction
@@ -50,14 +84,32 @@ COMMON_YDL_OPTS = {
     'noplaylist': True,
 }
 
+# YouTube sometimes answers "Sign in to confirm you're not a bot" for server
+# IPs; a Netscape cookies.txt exported from a logged-in browser fixes it.
+COOKIES_FILE = OPTIONS.get("cookies_file") or "/share/ytdlp/cookies.txt"
+if os.path.isfile(COOKIES_FILE):
+    COMMON_YDL_OPTS['cookiefile'] = COOKIES_FILE
+    print(f"Using cookies from {COOKIES_FILE}")
+
+
+def _play_idle():
+    return {"status": "idle", "entity_id": None, "player": None, "title": None,
+            "thumbnail": None, "url": None, "message": None, "time": None}
+
 
 class Progress:
-    """Current download state, mirrored to the Home Assistant sensor."""
+    """Current download state, mirrored to the Home Assistant sensor.
+
+    `data` is reset for every download job; `recent` (last finished jobs) and
+    `play` (last /play request) live outside it so they survive the reset.
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.last_push = 0.0
         self.data = self._idle()
+        self.recent = []
+        self.play = _play_idle()
 
     @staticmethod
     def _idle():
@@ -85,9 +137,13 @@ class Progress:
             "finished": None,
         }
 
+    def _full(self):
+        return dict(self.data, errors=list(self.data["errors"]),
+                    recent=[dict(r) for r in self.recent], play=dict(self.play))
+
     def snapshot(self):
         with self.lock:
-            return dict(self.data, errors=list(self.data["errors"]))
+            return self._full()
 
     def update(self, force=False, **values):
         with self.lock:
@@ -96,8 +152,19 @@ class Progress:
             if not force and now - self.last_push < PUSH_INTERVAL:
                 return
             self.last_push = now
-            data = dict(self.data, errors=list(self.data["errors"]))
+            data = self._full()
         push_state(data)
+
+    def set_play(self, **values):
+        with self.lock:
+            self.play.update(values, time=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+            self.last_push = time.monotonic()
+            data = self._full()
+        push_state(data)
+
+    def add_recent(self, entry):
+        with self.lock:
+            self.recent = ([entry] + self.recent)[:RECENT_MAX]
 
     def add_error(self, message):
         with self.lock:
@@ -138,6 +205,7 @@ def push_state(data):
         "processing": "mdi:cog-sync",
         "finished": "mdi:check-circle",
         "error": "mdi:alert-circle",
+        "cancelled": "mdi:cancel",
     }
     attributes = dict(data)
     attributes.update({
@@ -187,6 +255,8 @@ def overall_percent(index, count, item_percent):
 
 
 def progress_hook(d):
+    if cancel_event.is_set():
+        raise DownloadCancelled("Cancelled")
     info = d.get("info_dict") or {}
     index, count = item_position(info)
     title = info.get("title")
@@ -242,6 +312,8 @@ PP_MESSAGES = {"Merger": "Merging", "ExtractAudio": "Converting to mp3"}
 
 
 def postprocessor_hook(d):
+    if cancel_event.is_set():
+        raise DownloadCancelled("Cancelled")
     info = d.get("info_dict") or {}
     index, count = item_position(info)
     action = PP_MESSAGES.get(d.get("postprocessor"))
@@ -269,7 +341,16 @@ def postprocessor_hook(d):
         )
 
 
-def build_download_opts(media_type, target_dir):
+def video_format(quality):
+    quality = str(quality or "best")
+    if quality.isdigit():
+        h = int(quality)
+        return (f'bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]'
+                f'/best[height<={h}][ext=mp4]/best[height<={h}]')
+    return 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/mp4'
+
+
+def build_download_opts(media_type, target_dir, quality=None):
     opts = dict(COMMON_YDL_OPTS)
     opts.update({
         'outtmpl': f'{target_dir}/%(title)s.%(ext)s',
@@ -281,7 +362,7 @@ def build_download_opts(media_type, target_dir):
         'ignoreerrors': 'only_download',
     })
     if media_type == "video":
-        opts['format'] = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/mp4'
+        opts['format'] = video_format(quality or VIDEO_QUALITY)
     else:
         opts.update({
             'format': 'bestaudio/best',
@@ -296,6 +377,7 @@ def build_download_opts(media_type, target_dir):
 
 
 def run_job(job):
+    cancel_event.clear()
     os.makedirs(job["target_dir"], exist_ok=True)
     with progress.lock:
         progress.data = Progress._idle()
@@ -309,9 +391,13 @@ def run_job(job):
         started=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         message="Fetching info...",
     )
+    cancelled = False
     try:
-        with yt_dlp.YoutubeDL(build_download_opts(job["media_type"], job["target_dir"])) as ydl:
+        opts = build_download_opts(job["media_type"], job["target_dir"], job.get("quality"))
+        with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([job["url"]])
+    except DownloadCancelled:
+        cancelled = True
     except Exception as e:
         print("ERROR in download job %s: %r" % (job["id"], e))
         traceback.print_exc()
@@ -323,17 +409,28 @@ def run_job(job):
 
     state = progress.snapshot()
     completed, failed = state["completed"], state["failed"]
-    if completed and failed:
+    if cancelled:
+        status = "cancelled"
+        message = f"Cancelled ({completed} saved)" if completed else "Cancelled"
+    elif completed and failed:
         status, message = "finished", f"Done: {completed} saved, {failed} failed"
     elif completed:
         status, message = "finished", f"Done: {completed} saved" if completed > 1 else f"Done: {state['title']}"
     else:
         status = "error"
         message = state["errors"][-1] if state["errors"] else "Nothing was downloaded"
+    progress.add_recent({
+        "title": state["playlist"] or state["title"] or job["url"],
+        "media_type": job["media_type"],
+        "status": status,
+        "message": message,
+        "saved_to": job["target_dir"],
+        "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    })
     progress.update(
         force=True,
         status=status,
-        percent=100 if completed else 0,
+        percent=state["percent"] if cancelled else (100 if completed else 0),
         speed=None,
         eta=None,
         message=message,
@@ -373,61 +470,156 @@ def keep_sensor_published():
         time.sleep(30)
 
 
+class StreamError(Exception):
+    pass
+
+
+def extract_stream(url):
+    """Resolve a YouTube URL to a direct audio stream.
+
+    Returns the selected format info (url, ext, http_headers) plus title and
+    thumbnail of the video. Playlist/channel URLs fall back to the first entry.
+    """
+    ydl_opts = dict(COMMON_YDL_OPTS)
+    # m4a first: Cast/Sonos players handle audio/mp4 better than webm/opus.
+    ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        print("ERROR extracting stream for %s: %r" % (url, e))
+        traceback.print_exc()
+        raise StreamError(str(e).replace("ERROR: ", "", 1))
+
+    if info.get('_type') == 'playlist' or 'entries' in info:
+        entries = [e for e in (info.get('entries') or []) if e]
+        if not entries:
+            raise StreamError("No video found at URL (empty playlist/channel)")
+        info = entries[0]
+
+    fmt = info
+    if 'url' not in info and info.get('requested_formats'):
+        fmt = info['requested_formats'][0]
+    if not fmt.get('url'):
+        print("ERROR: yt-dlp returned no stream URL. Info keys: %s" % list(info.keys()))
+        raise StreamError("No stream URL found")
+    return {
+        "stream_url": fmt['url'],
+        "http_headers": fmt.get('http_headers') or info.get('http_headers') or {},
+        "ext": fmt.get('ext'),
+        "title": info.get('title'),
+        "thumbnail": info.get('thumbnail'),
+    }
+
+
+def ha_request(method, path, **kwargs):
+    return requests.request(method, f"{HA_API}/{path}",
+                            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"}, timeout=20, **kwargs)
+
+
+def friendly_name(entity_id):
+    try:
+        r = ha_request("GET", f"states/{entity_id}")
+        if r.ok:
+            return r.json().get("attributes", {}).get("friendly_name") or entity_id
+    except requests.RequestException:
+        pass
+    return entity_id
+
+
+@app.route('/play', methods=['POST'])
+def play():
+    """Resolve a YouTube URL and play it on a Home Assistant media_player.
+
+    Body: {"url": "<youtube url>", "entity_id": "media_player.x"}
+    Progress/result is published in the `play` attribute of the sensor.
+    """
+    data = request.get_json(silent=True) or {}
+    url = (data.get('url') or data.get('download_url') or '').strip()
+    entity_id = (data.get('entity_id') or data.get('player') or '').strip()
+    if not url or not entity_id.startswith('media_player.'):
+        return jsonify({"error": "Missing url or entity_id (media_player.*)"}), 400
+    if not SUPERVISOR_TOKEN:
+        return jsonify({"error": "Home Assistant API not available (homeassistant_api: true)"}), 500
+
+    player = friendly_name(entity_id)
+    progress.set_play(status="resolving", entity_id=entity_id, player=player, url=url,
+                      title=None, thumbnail=None, message=f"Finding stream for {player}...")
+    try:
+        s = extract_stream(url)
+    except StreamError as e:
+        progress.set_play(status="error", message=str(e))
+        return jsonify({"status": "error", "error": str(e)}), 500
+
+    content_type = "audio/mp4" if s["ext"] in ("m4a", "mp4") else "audio/webm" if s["ext"] == "webm" else "music"
+    payload = {
+        "entity_id": entity_id,
+        "media_content_id": s["stream_url"],
+        "media_content_type": content_type,
+        "extra": {"title": s["title"], "thumb": s["thumbnail"],
+                  "metadata": {"title": s["title"], "images": [{"url": s["thumbnail"]}] if s["thumbnail"] else []}},
+    }
+    try:
+        r = ha_request("POST", "services/media_player/play_media", json=payload)
+        ok = r.ok
+        detail = "" if ok else f"play_media failed ({r.status_code}): {r.text[:200]}"
+    except requests.RequestException as e:
+        ok, detail = False, f"play_media failed: {e}"
+    if not ok:
+        print("ERROR in /play: %s" % detail)
+        progress.set_play(status="error", title=s["title"], thumbnail=s["thumbnail"], message=detail)
+        return jsonify({"status": "error", "error": detail}), 502
+
+    progress.set_play(status="playing", title=s["title"], thumbnail=s["thumbnail"],
+                      message=f"Playing on {player}")
+    print("Playing %s on %s" % (s["title"], entity_id))
+    return jsonify({"status": "playing", "title": s["title"], "player": player})
+
+
+@app.route('/cancel', methods=['POST'])
+def cancel():
+    """Drop all queued downloads and stop the running one."""
+    dropped = 0
+    while True:
+        try:
+            jobs.get_nowait()
+        except queue.Empty:
+            break
+        jobs.task_done()
+        dropped += 1
+    busy = progress.snapshot()["status"] in ("extracting", "downloading", "processing")
+    if busy:
+        cancel_event.set()
+    progress.update(force=True, queued=0)
+    return jsonify({"status": "cancelling" if busy else "idle", "dropped": dropped})
+
+
 @app.route('/download', methods=['POST'])
 def download():
-    data = request.get_json()
-    url = data.get('download_url')
+    data = request.get_json(silent=True) or {}
+    url = (data.get('download_url') or data.get('url') or '').strip()
     media_type = data.get('media_type')
 
     if not url or media_type not in ("video", "audio", "stream"):
         return jsonify({"error": "Missing or invalid parameters"}), 400
 
     if media_type == "stream":
-        # Extract the direct media URL together with the HTTP headers
-        # (User-Agent, Cookie, Referer, etc.) that the streaming URL
-        # requires. googlevideo.com URLs return 403 Forbidden if these
-        # headers are not sent along with the request, which is why
-        # opening the plain stream_url in a browser/media player fails
-        # even though this endpoint returns 200.
-        ydl_opts = dict(COMMON_YDL_OPTS)
-        ydl_opts['format'] = 'bestaudio/best'
+        # Kept for stream.sh compatibility; prefer POST /play. googlevideo.com
+        # URLs need the returned http_headers or they answer 403.
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-
-                # If we still got a playlist/channel result (e.g. the URL
-                # itself is a playlist/channel URL, not just a video that
-                # happens to belong to one), fall back to the first entry.
-                if info.get('_type') == 'playlist' or 'entries' in info:
-                    entries = list(info.get('entries') or [])
-                    if not entries:
-                        print("ERROR: yt-dlp returned an empty playlist/channel for url=%s" % url)
-                        return jsonify({"error": "No video found at URL (empty playlist/channel)"}), 500
-                    info = entries[0]
-
-                if 'url' not in info and info.get('requested_formats'):
-                    info = info['requested_formats'][0]
-                stream_url = info.get('url')
-                http_headers = info.get('http_headers', {})
-                if not stream_url:
-                    print("ERROR: yt-dlp returned no stream URL. Info keys: %s" % list(info.keys()))
-                    return jsonify({"error": "No stream URL found"}), 500
-                return jsonify({
-                    "status": "success",
-                    "stream_url": stream_url,
-                    "http_headers": http_headers
-                })
-        except Exception as e:
-            print("ERROR in /download (stream): %s" % repr(e))
-            traceback.print_exc()
+            s = extract_stream(url)
+        except StreamError as e:
             return jsonify({"error": "yt-dlp failed", "details": str(e)}), 500
+        return jsonify({"status": "success", "stream_url": s["stream_url"], "http_headers": s["http_headers"],
+                        "title": s["title"]})
 
-    subfolder = request.args.get("subfolder", "ytdowns")
+    subfolder = request.args.get("subfolder", DEFAULT_SUBFOLDER)
     target_dir = os.path.join(MEDIA_PATH, subfolder, media_type)
 
     # Downloads run in the background so the caller (rest_command) returns
     # immediately; follow progress through the HA sensor or GET /status.
-    job = {"id": uuid.uuid4().hex[:8], "url": url, "media_type": media_type, "target_dir": target_dir}
+    job = {"id": uuid.uuid4().hex[:8], "url": url, "media_type": media_type, "target_dir": target_dir,
+           "quality": data.get('quality')}
     busy = progress.snapshot()["status"] in ("extracting", "downloading", "processing")
     jobs.put(job)
     if busy:
@@ -445,7 +637,8 @@ def status():
 def index():
     return "yt-dlp unified streamer/downloader is running."
 
+
 if __name__ == '__main__':
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=keep_sensor_published, daemon=True).start()
-    app.run(host='0.0.0.0', port=5903)
+    app.run(host='0.0.0.0', port=PORT)

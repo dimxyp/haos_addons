@@ -51,7 +51,7 @@ the attributes hold the details:
 
 | Attribute | Example |
 |-----------|---------|
-| `status` | `idle`, `extracting`, `downloading`, `processing`, `finished`, `error` |
+| `status` | `idle`, `extracting`, `downloading`, `processing`, `finished`, `error`, `cancelled` |
 | `message` | `Downloading 2/3: <title>`, `Converting to mp3 1/3: <title>`, `Done: 2 saved, 1 failed` |
 | `title` / `playlist` | current video / playlist title |
 | `item` / `items` | position in the playlist (`2` / `3`) |
@@ -137,8 +137,63 @@ add it as the last entry of the `entities` card. It stays hidden while the add-o
 
 
 
-### 📡 Streaming via `shell_command`
+### ▶️ Play on a speaker via `POST /play` (recommended)
 
+The add-on resolves the stream and calls `media_player.play_media` itself through the Supervisor API,
+so no shell script or long-lived token is needed. The result is published in the `play` attribute
+of `sensor.ytdlp_download` (`status`: `resolving` / `playing` / `error`, `title`, `player`, `message`).
+
+```yaml
+rest_command:
+  yt_dlp_play:
+    url: "http://192.168.X.X:5903/play"
+    method: POST
+    content_type: "application/json"
+    payload: '{"url": "{{ url }}", "entity_id": "{{ entity_id }}"}'
+    timeout: 60
+  yt_dlp_cancel:
+    url: "http://192.168.X.X:5903/cancel"
+    method: POST
+```
+
+```yaml
+# script: play a YouTube link on a speaker and report errors
+yt_play:
+  fields:
+    url: {}
+    player: {}
+  sequence:
+    - action: rest_command.yt_dlp_play
+      data:
+        url: "{{ url }}"
+        entity_id: "{{ player }}"
+      response_variable: resp
+    - if: "{{ resp.status != 200 }}"
+      then:
+        - action: persistent_notification.create
+          data:
+            title: YouTube
+            message: "{{ resp.content.error | default('Play failed') }}"
+```
+
+`POST /cancel` drops all queued downloads and stops the running one (status `cancelled`).
+
+### ⚙️ Options
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `port` | `5903` | HTTP port of the API |
+| `subfolder` | `ytdowns` | Folder under `/media` for downloads (`?subfolder=` overrides it per request) |
+| `video_quality` | `best` | Max video height: `best`, `2160`, `1440`, `1080`, `720`, `480` (`"quality"` in the request body overrides it) |
+| `update_ytdlp_on_start` | `true` | Upgrade yt-dlp on every start, so YouTube changes don't break downloads |
+| `cookies_file` | `/share/ytdlp/cookies.txt` | Netscape cookies.txt from a logged-in browser; used when present. Fixes YouTube's "Sign in to confirm you're not a bot" ([how to export](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies)) |
+
+The sensor also has a `recent` attribute with the last 5 finished downloads
+(`title`, `media_type`, `status`, `message`, `finished`).
+
+### 📡 Streaming via `shell_command` (legacy)
+
+Still supported, but `POST /play` above replaces it.
 Since rest_command does not support capturing response, streaming is handled via shell_command:
 
 ```yaml

@@ -1,5 +1,5 @@
 name: "YT-dlp"
-version: "1.1.4"
+version: "1.2.0"
 slug: ytdlp
 description: "yt-dlp for ha"
 url: https://github.com/dimxyp/haos_addons/tree/main/ytdlp
@@ -15,10 +15,17 @@ host_network: true
 options:
   port: 5903
   subfolder: ytdowns
+  video_quality: best
+  update_ytdlp_on_start: true
+  cookies_file: /share/ytdlp/cookies.txt
 schema:
   port: int
   subfolder: str
+  video_quality: list(best|2160|1440|1080|720|480)
+  update_ytdlp_on_start: bool
+  cookies_file: str?
 ports:
   5903/tcp: 5903
 map:
   - media:rw
+  - share:ro
