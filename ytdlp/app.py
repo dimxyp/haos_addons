@@ -1,6 +1,7 @@
 from flask import Flask, request, jsonify
 import json
 import os
+import shutil
 import queue
 import subprocess
 import sys
@@ -86,10 +87,34 @@ COMMON_YDL_OPTS = {
 
 # YouTube sometimes answers "Sign in to confirm you're not a bot" for server
 # IPs; a Netscape cookies.txt exported from a logged-in browser fixes it.
+# yt-dlp writes rotated cookies back after every run and /share is mounted
+# read-only, so the file is copied to /data and used from there. A newer
+# file in /share replaces the copy without restarting the add-on.
 COOKIES_FILE = OPTIONS.get("cookies_file") or "/share/ytdlp/cookies.txt"
-if os.path.isfile(COOKIES_FILE):
-    COMMON_YDL_OPTS['cookiefile'] = COOKIES_FILE
-    print(f"Using cookies from {COOKIES_FILE}")
+COOKIES_COPY = "/data/cookies.txt"
+_cookies_mtime = None
+
+
+def ydl_base_opts():
+    global _cookies_mtime
+    opts = dict(COMMON_YDL_OPTS)
+    try:
+        mtime = os.path.getmtime(COOKIES_FILE)
+    except OSError:
+        if _cookies_mtime is not None:
+            print(f"Cookies file {COOKIES_FILE} removed; continuing without cookies")
+            _cookies_mtime = None
+        return opts
+    if mtime != _cookies_mtime:
+        try:
+            shutil.copyfile(COOKIES_FILE, COOKIES_COPY)
+            _cookies_mtime = mtime
+            print(f"Using cookies from {COOKIES_FILE}")
+        except OSError as e:
+            print("WARNING: could not copy cookies file: %r" % e)
+            return opts
+    opts['cookiefile'] = COOKIES_COPY
+    return opts
 
 
 def _play_idle():
@@ -351,7 +376,7 @@ def video_format(quality):
 
 
 def build_download_opts(media_type, target_dir, quality=None):
-    opts = dict(COMMON_YDL_OPTS)
+    opts = ydl_base_opts()
     opts.update({
         'outtmpl': f'{target_dir}/%(title)s.%(ext)s',
         'progress_hooks': [progress_hook],
@@ -480,7 +505,7 @@ def extract_stream(url):
     Returns the selected format info (url, ext, http_headers) plus title and
     thumbnail of the video. Playlist/channel URLs fall back to the first entry.
     """
-    ydl_opts = dict(COMMON_YDL_OPTS)
+    ydl_opts = ydl_base_opts()
     # m4a first: Cast/Sonos players handle audio/mp4 better than webm/opus.
     ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
     try:

@@ -186,10 +186,25 @@ yt_play:
 | `subfolder` | `ytdowns` | Folder under `/media` for downloads (`?subfolder=` overrides it per request) |
 | `video_quality` | `best` | Max video height: `best`, `2160`, `1440`, `1080`, `720`, `480` (`"quality"` in the request body overrides it) |
 | `update_ytdlp_on_start` | `true` | Upgrade yt-dlp on every start, so YouTube changes don't break downloads |
-| `cookies_file` | `/share/ytdlp/cookies.txt` | Netscape cookies.txt from a logged-in browser; used when present. Fixes YouTube's "Sign in to confirm you're not a bot" ([how to export](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies)) |
+| `cookies_file` | `/share/ytdlp/cookies.txt` | Netscape cookies.txt from a logged-in browser; used when present (no restart needed). Fixes YouTube's "Sign in to confirm you're not a bot" (see below) |
 
 The sensor also has a `recent` attribute with the last 5 finished downloads
 (`title`, `media_type`, `status`, `message`, `finished`).
+
+#### 🍪 YouTube cookies ("Sign in to confirm you're not a bot")
+
+YouTube sometimes flags a home/server IP and then refuses every video without a logged-in session.
+yt-dlp cannot log in with a username/password (OAuth no longer works), so it needs browser cookies:
+
+1. Open a **private/incognito** window and sign in to YouTube (a spare Google account is safer:
+   YouTube may block accounts used for downloading).
+2. In the same tab open `https://www.youtube.com/robots.txt`.
+3. Export the `youtube.com` cookies in Netscape format with an extension such as
+   "Get cookies.txt LOCALLY", then **close the private window** (otherwise YouTube rotates the cookies).
+4. Save the file as `share\ytdlp\cookies.txt` (Samba: `\\<ha-ip>\share\ytdlp\cookies.txt`).
+
+The add-on picks up a new or updated file on the next request, without a restart. It works on a
+copy in `/data`, so cookies that YouTube rotates are kept.
 
 ### 📡 Streaming via `shell_command` (legacy)
 
