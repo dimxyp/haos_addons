@@ -54,7 +54,8 @@ HA_API = "http://supervisor/core/api"
 HA_STATES_URL = f"{HA_API}/states/{HA_SENSOR}"
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN")
 PUSH_INTERVAL = 1.0
-RECENT_MAX = 5
+RECENT_MAX = 10
+RECENT_FILE = "/data/recent.json"
 
 PORT = int(OPTIONS.get("port", 5903))
 DEFAULT_SUBFOLDER = OPTIONS.get("subfolder", "ytdowns")
@@ -133,8 +134,16 @@ class Progress:
         self.lock = threading.Lock()
         self.last_push = 0.0
         self.data = self._idle()
-        self.recent = []
+        self.recent = self._load_recent()
         self.play = _play_idle()
+
+    @staticmethod
+    def _load_recent():
+        try:
+            with open(RECENT_FILE, encoding="utf-8") as f:
+                return json.load(f)[:RECENT_MAX]
+        except (OSError, ValueError):
+            return []
 
     @staticmethod
     def _idle():
@@ -188,8 +197,17 @@ class Progress:
         push_state(data)
 
     def add_recent(self, entry):
+        # Same link + action again moves the old entry to the top.
         with self.lock:
-            self.recent = ([entry] + self.recent)[:RECENT_MAX]
+            others = [r for r in self.recent
+                      if not (r.get("url") == entry.get("url") and r.get("media_type") == entry.get("media_type"))]
+            self.recent = ([entry] + others)[:RECENT_MAX]
+            recent = list(self.recent)
+        try:
+            with open(RECENT_FILE, "w", encoding="utf-8") as f:
+                json.dump(recent, f, ensure_ascii=False)
+        except OSError as e:
+            print("WARNING: could not save recent list: %r" % e)
 
     def add_error(self, message):
         with self.lock:
@@ -446,6 +464,7 @@ def run_job(job):
         message = state["errors"][-1] if state["errors"] else "Nothing was downloaded"
     progress.add_recent({
         "title": state["playlist"] or state["title"] or job["url"],
+        "url": job["url"],
         "media_type": job["media_type"],
         "status": status,
         "message": message,
@@ -597,6 +616,16 @@ def play():
 
     progress.set_play(status="playing", title=s["title"], thumbnail=s["thumbnail"],
                       message=f"Playing on {player}")
+    progress.add_recent({
+        "title": s["title"] or url,
+        "url": url,
+        "media_type": "play",
+        "player": player,
+        "status": "finished",
+        "message": f"Played on {player}",
+        "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    })
+    progress.update(force=True)
     print("Playing %s on %s" % (s["title"], entity_id))
     return jsonify({"status": "playing", "title": s["title"], "player": player})
 

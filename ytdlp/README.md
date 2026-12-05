@@ -188,8 +188,9 @@ yt_play:
 | `update_ytdlp_on_start` | `true` | Upgrade yt-dlp on every start, so YouTube changes don't break downloads |
 | `cookies_file` | `/share/ytdlp/cookies.txt` | Netscape cookies.txt from a logged-in browser; used when present (no restart needed). Fixes YouTube's "Sign in to confirm you're not a bot" (see below) |
 
-The sensor also has a `recent` attribute with the last 5 finished downloads
-(`title`, `media_type`, `status`, `message`, `finished`).
+The sensor also has a `recent` attribute with the last 10 downloads and plays
+(`title`, `url`, `media_type` = `audio`/`video`/`play`, `status`, `message`, `finished`); it is kept in `/data`,
+so it survives restarts. Repeating the same link and action moves the entry to the top.
 
 #### 🍪 YouTube cookies ("Sign in to confirm you're not a bot")
 
