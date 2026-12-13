@@ -665,7 +665,9 @@ def play():
     if not SUPERVISOR_TOKEN:
         return jsonify({"error": "Home Assistant API not available (homeassistant_api: true)"}), 500
 
-    player = friendly_name(entity_id)
+    # "player_name" lets HA show the speaker the user picked (e.g. OfficeRadio) when the
+    # stream is actually sent to another player (the MPD feeding it).
+    player = (data.get('player_name') or '').strip() or friendly_name(entity_id)
     progress.set_play(status="resolving", entity_id=entity_id, player=player, url=url,
                       title=None, thumbnail=None, message=f"Finding stream for {player}...")
     try:
