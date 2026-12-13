@@ -600,12 +600,42 @@ class StreamError(Exception):
     pass
 
 
-def extract_stream(url):
-    """Resolve a YouTube URL to a direct audio stream.
+PLAYLIST_MAX = 200
 
-    Returns the selected format info (url, ext, http_headers) plus title and
-    thumbnail of the video. Playlist/channel URLs fall back to the first entry.
+
+def list_entries(url):
+    """Return (playlist_title, [video urls]) without resolving every video.
+
+    A plain video (or a watch?v=...&list=... link, see `noplaylist`) gives a single entry.
     """
+    opts = ydl_base_opts()
+    opts.update({'extract_flat': 'in_playlist', 'playlistend': PLAYLIST_MAX})
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        print("ERROR listing %s: %r" % (url, e))
+        raise StreamError(str(e).replace("ERROR: ", "", 1))
+    if info.get('_type') != 'playlist' and 'entries' not in info:
+        return None, [url]
+    urls = []
+    for e in info.get('entries') or []:
+        if not e:
+            continue
+        u = e.get('url') or e.get('webpage_url')
+        if u and not u.startswith('http') and e.get('id'):
+            u = 'https://www.youtube.com/watch?v=' + e['id']
+        if not u and e.get('id'):
+            u = 'https://www.youtube.com/watch?v=' + e['id']
+        if u:
+            urls.append(u)
+    if not urls:
+        raise StreamError("No video found at URL (empty playlist/channel)")
+    return info.get('title'), urls
+
+
+def extract_stream(url):
+    """Resolve one YouTube video URL to a direct audio stream (url, ext, title, thumbnail, duration)."""
     ydl_opts = ydl_base_opts()
     # m4a first: Cast/Sonos players handle audio/mp4 better than webm/opus.
     ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
@@ -614,7 +644,6 @@ def extract_stream(url):
             info = ydl.extract_info(url, download=False)
     except Exception as e:
         print("ERROR extracting stream for %s: %r" % (url, e))
-        traceback.print_exc()
         raise StreamError(str(e).replace("ERROR: ", "", 1))
 
     if info.get('_type') == 'playlist' or 'entries' in info:
@@ -635,6 +664,7 @@ def extract_stream(url):
         "ext": fmt.get('ext'),
         "title": info.get('title'),
         "thumbnail": info.get('thumbnail'),
+        "duration": info.get('duration'),
     }
 
 
@@ -653,12 +683,150 @@ def friendly_name(entity_id):
     return entity_id
 
 
+def play_on(entity_id, s):
+    content_type = "audio/mp4" if s["ext"] in ("m4a", "mp4") else "audio/webm" if s["ext"] == "webm" else "music"
+    payload = {
+        "entity_id": entity_id,
+        "media_content_id": s["stream_url"],
+        "media_content_type": content_type,
+        "extra": {"title": s["title"], "thumb": s["thumbnail"],
+                  "metadata": {"title": s["title"], "images": [{"url": s["thumbnail"]}] if s["thumbnail"] else []}},
+    }
+    try:
+        r = ha_request("POST", "services/media_player/play_media", json=payload)
+        return "" if r.ok else f"play_media failed ({r.status_code}): {r.text[:200]}"
+    except requests.RequestException as e:
+        return f"play_media failed: {e}"
+
+
+class PlayQueue:
+    """Plays a playlist on one media_player, one video at a time.
+
+    Players get a single stream URL per track, so a watcher thread follows the
+    player and starts the next track when the current one ends. A stop/pause by
+    the user (player idle well before the track's end) or another source taking
+    over the player ends the queue.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.gen = 0
+        self.entity_id = None
+        self.player = None
+        self.playlist = None
+        self.urls = []
+        self.index = -1
+        self.current = None
+
+    def start(self, entity_id, player, playlist, urls):
+        with self.lock:
+            self.gen += 1
+            self.entity_id, self.player, self.playlist, self.urls = entity_id, player, playlist, urls
+            self.index = -1
+            self.current = None
+            return self.gen
+
+    def stop(self):
+        with self.lock:
+            self.gen += 1
+            self.urls = []
+
+    def advance(self, gen, step=1, tries=3):
+        """Resolve and play the next playable track. Returns (stream info, error)."""
+        err = "End of playlist"
+        for _ in range(tries):
+            with self.lock:
+                if gen != self.gen:
+                    return None, "Superseded"
+                self.index += step
+                step = 1
+                if self.index < 0 or self.index >= len(self.urls):
+                    return None, "End of playlist"
+                url, index, count = self.urls[self.index], self.index, len(self.urls)
+            progress.set_play(status="resolving", index=index + 1, count=count,
+                              message=f"Finding track {index + 1}/{count} for {self.player}..." if count > 1
+                              else f"Finding stream for {self.player}...")
+            try:
+                s = extract_stream(url)
+            except StreamError as e:
+                err = str(e)
+                print("Skipping %s: %s" % (url, err))
+                continue
+            with self.lock:
+                if gen != self.gen:
+                    return None, "Superseded"
+            err = play_on(self.entity_id, s)
+            if err:
+                return None, err
+            with self.lock:
+                self.current = s
+            progress.set_play(status="playing", title=s["title"], thumbnail=s["thumbnail"],
+                              index=index + 1, count=count, playlist=self.playlist,
+                              message=f"Playing on {self.player}")
+            print("Playing %s (%d/%d) on %s" % (s["title"], index + 1, count, self.entity_id))
+            return s, None
+        return None, err
+
+    def watch(self, gen):
+        played, seen, waited, last = 0.0, False, 0.0, time.monotonic()
+        while True:
+            time.sleep(2)
+            now = time.monotonic()
+            dt, last = now - last, now
+            with self.lock:
+                if gen != self.gen:
+                    return
+                cur = self.current
+            try:
+                r = ha_request("GET", f"states/{self.entity_id}")
+                st = r.json() if r.ok else {}
+            except (requests.RequestException, ValueError):
+                continue
+            state = st.get("state")
+            mcid = (st.get("attributes") or {}).get("media_content_id") or ""
+            if cur and mcid and seen and mcid[:60] != cur["stream_url"][:60]:
+                print("Play queue: %s is playing something else, stopping the queue" % self.entity_id)
+                self.stop()
+                return
+            if state in ("playing", "buffering"):
+                seen = True
+                if state == "playing":
+                    played += dt
+                continue
+            if state == "paused":
+                continue
+            if not seen:
+                waited += dt
+                if waited > 90:
+                    print("Play queue: %s never started playing" % self.entity_id)
+                    self.stop()
+                    return
+                continue
+            duration = (cur or {}).get("duration") or 0
+            if duration and played < duration - 20:
+                print("Play queue: stopped on %s after %ds of %ds" % (self.entity_id, played, duration))
+                self.stop()
+                progress.set_play(status="stopped", message=f"Stopped on {self.player}")
+                return
+            s, err = self.advance(gen)
+            if not s:
+                if err != "Superseded":
+                    self.stop()
+                    progress.set_play(status="finished" if err == "End of playlist" else "error",
+                                      message="Playlist finished" if err == "End of playlist" else err)
+                return
+            played, seen, waited = 0.0, False, 0.0
+
+
+play_queue = PlayQueue()
+
+
 @app.route('/play', methods=['POST'])
 def play():
-    """Resolve a YouTube URL and play it on a Home Assistant media_player.
+    """Resolve a YouTube URL (video or playlist) and play it on a Home Assistant media_player.
 
-    Body: {"url": "<youtube url>", "entity_id": "media_player.x"}
-    Progress/result is published in the `play` attribute of the sensor.
+    Body: {"url": "<youtube url>", "entity_id": "media_player.x", "player_name"?}
+    Playlists play track by track; progress/result is in the `play` attribute of the sensor.
     """
     data = request.get_json(silent=True) or {}
     url = (data.get('url') or data.get('download_url') or '').strip()
@@ -671,47 +839,60 @@ def play():
     # "player_name" lets HA show the speaker the user picked (e.g. OfficeRadio) when the
     # stream is actually sent to another player (the MPD feeding it).
     player = (data.get('player_name') or '').strip() or friendly_name(entity_id)
-    progress.set_play(status="resolving", entity_id=entity_id, player=player, url=url,
-                      title=None, thumbnail=None, message=f"Finding stream for {player}...")
+    play_queue.stop()
+    progress.set_play(status="resolving", entity_id=entity_id, player=player, url=url, title=None,
+                      thumbnail=None, index=None, count=None, playlist=None,
+                      message=f"Finding stream for {player}...")
     try:
-        s = extract_stream(url)
+        playlist, urls = list_entries(url)
     except StreamError as e:
         progress.set_play(status="error", message=str(e))
         return jsonify({"status": "error", "error": str(e)}), 500
 
-    content_type = "audio/mp4" if s["ext"] in ("m4a", "mp4") else "audio/webm" if s["ext"] == "webm" else "music"
-    payload = {
-        "entity_id": entity_id,
-        "media_content_id": s["stream_url"],
-        "media_content_type": content_type,
-        "extra": {"title": s["title"], "thumb": s["thumbnail"],
-                  "metadata": {"title": s["title"], "images": [{"url": s["thumbnail"]}] if s["thumbnail"] else []}},
-    }
-    try:
-        r = ha_request("POST", "services/media_player/play_media", json=payload)
-        ok = r.ok
-        detail = "" if ok else f"play_media failed ({r.status_code}): {r.text[:200]}"
-    except requests.RequestException as e:
-        ok, detail = False, f"play_media failed: {e}"
-    if not ok:
-        print("ERROR in /play: %s" % detail)
-        progress.set_play(status="error", title=s["title"], thumbnail=s["thumbnail"], message=detail)
-        return jsonify({"status": "error", "error": detail}), 502
+    gen = play_queue.start(entity_id, player, playlist, urls)
+    s, err = play_queue.advance(gen)
+    if not s:
+        progress.set_play(status="error", message=err)
+        return jsonify({"status": "error", "error": err}), 502 if err.startswith("play_media") else 500
+    if len(urls) > 1:
+        threading.Thread(target=play_queue.watch, args=(gen,), daemon=True).start()
 
-    progress.set_play(status="playing", title=s["title"], thumbnail=s["thumbnail"],
-                      message=f"Playing on {player}")
     progress.add_recent({
-        "title": s["title"] or url,
+        "title": playlist or s["title"] or url,
         "url": url,
         "media_type": "play",
         "player": player,
         "status": "finished",
-        "message": f"Played on {player}",
+        "message": f"Played on {player}" + (f" ({len(urls)} tracks)" if len(urls) > 1 else ""),
         "finished": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     })
     progress.update(force=True)
-    print("Playing %s on %s" % (s["title"], entity_id))
-    return jsonify({"status": "playing", "title": s["title"], "player": player})
+    return jsonify({"status": "playing", "title": s["title"], "player": player, "count": len(urls)})
+
+
+@app.route('/play/next', methods=['POST'])
+def play_next():
+    """Skip to the next (or with {"step": -1} the previous) track of the playing playlist."""
+    data = request.get_json(silent=True) or {}
+    step = -1 if str(data.get('step', 1)).strip() in ('-1', 'prev', 'previous') else 1
+    with play_queue.lock:
+        count = len(play_queue.urls)
+    if count < 2:
+        return jsonify({"status": "error", "error": "No playlist is playing"}), 409
+    # Restart the watcher so it does not take the skip for a user stop.
+    with play_queue.lock:
+        play_queue.gen += 1
+        gen = play_queue.gen
+    s, err = play_queue.advance(gen, step=step)
+    if not s:
+        if err == "End of playlist":
+            with play_queue.lock:
+                play_queue.index -= step
+        if err != "Superseded":
+            threading.Thread(target=play_queue.watch, args=(gen,), daemon=True).start()
+        return jsonify({"status": "error", "error": err}), 409
+    threading.Thread(target=play_queue.watch, args=(gen,), daemon=True).start()
+    return jsonify({"status": "playing", "title": s["title"]})
 
 
 @app.route('/pin', methods=['POST'])

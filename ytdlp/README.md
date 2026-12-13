@@ -141,7 +141,13 @@ add it as the last entry of the `entities` card. It stays hidden while the add-o
 
 The add-on resolves the stream and calls `media_player.play_media` itself through the Supervisor API,
 so no shell script or long-lived token is needed. The result is published in the `play` attribute
-of `sensor.ytdlp_download` (`status`: `resolving` / `playing` / `error`, `title`, `player`, `message`).
+of `sensor.ytdlp_download` (`status`: `resolving` / `playing` / `stopped` / `finished` / `error`, `title`,
+`player`, `message`, and for playlists `playlist`, `index`, `count`).
+
+Playlist links play track by track (up to 200): the first track starts right away and the add-on
+starts the next one when the player finishes the current one; unavailable videos are skipped.
+Stopping the player (or playing something else on it) ends the playlist.
+`POST /play/next` skips to the next track, `{"step": -1}` goes back one.
 
 ```yaml
 rest_command:
