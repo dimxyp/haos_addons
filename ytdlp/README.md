@@ -196,7 +196,10 @@ rest_command:
 ```
 
 Body: `url` (required), `title`, `media_type`, `pinned` (`true`/`false`; without it the call toggles).
-Pinned links are listed in the sensor's `pins` attribute (newest first, up to 50) and at `GET /pins`.
+Pinned links are listed in the `pins` attribute of `sensor.ytdlp_library` (newest first, up to 50) and at `GET /pins`.
+
+`POST /history/remove` with `{"url", "media_type"?}` removes a link from the recent list
+(without `media_type` every entry of that link goes).
 
 ### ⚙️ Options
 
@@ -208,10 +211,13 @@ Pinned links are listed in the sensor's `pins` attribute (newest first, up to 50
 | `update_ytdlp_on_start` | `true` | Upgrade yt-dlp on every start, so YouTube changes don't break downloads. The installed version is in the sensor's `ytdlp_version` attribute, so an automation can restart the add-on when a new [yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases) appears |
 | `cookies_file` | `/share/ytdlp/cookies.txt` | Netscape cookies.txt from a logged-in browser; used when present (no restart needed). Fixes YouTube's "Sign in to confirm you're not a bot" (see below) |
 
-The sensor also has a `recent` attribute with the last 10 downloads and plays
-(`title`, `url`, `media_type` = `audio`/`video`/`play`, `status`, `message`, `finished`). Recent entries and
-pins are stored in a SQLite database (`/data/ytdlp.db`), so they survive restarts and updates.
-Repeating the same link and action moves the entry to the top.
+`sensor.ytdlp_library` holds the recent list and the pins. Its state is the number of recent
+entries and its `recent` attribute lists the last 50 downloads and plays (`title`, `url`,
+`media_type` = `audio`/`video`/`play`, `status`, `player`, `finished`); older ones are deleted.
+It changes only when the list does, and stays below the recorder's 16 KB attribute limit (the
+oldest entries are left out of the entity if needed). `GET /status` also returns `recent` and `pins`.
+Recent entries and pins are stored in a SQLite database (`/data/ytdlp.db`), so they survive restarts
+and updates. Repeating the same link and action moves the entry to the top.
 
 #### 🍪 YouTube cookies ("Sign in to confirm you're not a bot")
 

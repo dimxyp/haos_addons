@@ -53,9 +53,14 @@ MEDIA_PATH = "/media"
 HA_SENSOR = os.environ.get("YTDLP_SENSOR", "sensor.ytdlp_download")
 HA_API = "http://supervisor/core/api"
 HA_STATES_URL = f"{HA_API}/states/{HA_SENSOR}"
+# Recent list and pins live in their own entity, updated only when they change,
+# so the progress sensor (pushed every second while downloading) stays small.
+HA_LIBRARY = os.environ.get("YTDLP_LIBRARY_SENSOR", "sensor.ytdlp_library")
+# Home Assistant's recorder skips attributes above 16 KB; keep the entity below that.
+LIBRARY_MAX_BYTES = 14000
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN")
 PUSH_INTERVAL = 1.0
-RECENT_MAX = 10
+RECENT_MAX = 50
 PINS_MAX = 50
 RECENT_FILE = "/data/recent.json"  # pre-1.3 storage, imported once into the database
 DB_FILE = os.environ.get("YTDLP_DB", "/data/ytdlp.db")
@@ -103,6 +108,13 @@ class Store:
             self.db.execute(
                 "DELETE FROM history WHERE rowid NOT IN (SELECT rowid FROM history ORDER BY finished DESC LIMIT ?)",
                 (RECENT_MAX,))
+
+    def remove_history(self, url, media_type=None):
+        with self.lock, self.db:
+            if media_type:
+                self.db.execute("DELETE FROM history WHERE url = ? AND media_type = ?", (url, media_type))
+            else:
+                self.db.execute("DELETE FROM history WHERE url = ?", (url,))
 
     def recent(self):
         with self.lock:
@@ -242,10 +254,12 @@ class Progress:
             "finished": None,
         }
 
-    def _full(self):
-        return dict(self.data, errors=list(self.data["errors"]),
-                    recent=[dict(r) for r in self.recent], pins=[dict(p) for p in self.pins],
-                    play=dict(self.play), ytdlp_version=ytdlp_version)
+    def _full(self, library=True):
+        d = dict(self.data, errors=list(self.data["errors"]),
+                 play=dict(self.play), ytdlp_version=ytdlp_version)
+        if library:
+            d.update(recent=[dict(r) for r in self.recent], pins=[dict(p) for p in self.pins])
+        return d
 
     def snapshot(self):
         with self.lock:
@@ -258,35 +272,43 @@ class Progress:
             if not force and now - self.last_push < PUSH_INTERVAL:
                 return
             self.last_push = now
-            data = self._full()
+            data = self._full(library=False)
         push_state(data)
 
     def set_play(self, **values):
         with self.lock:
             self.play.update(values, time=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
             self.last_push = time.monotonic()
-            data = self._full()
+            data = self._full(library=False)
         push_state(data)
+
+    def _reload_library(self):
+        recent, pins = self.store.recent(), self.store.pins()
+        with self.lock:
+            self.recent, self.pins = recent, pins
+        push_library(recent, pins)
 
     def add_recent(self, entry):
         try:
             self.store.add_history(entry)
-            recent = self.store.recent()
         except sqlite3.Error as e:
             print("WARNING: could not save recent entry: %r" % e)
             return
-        with self.lock:
-            self.recent = recent
+        self._reload_library()
+
+    def remove_recent(self, url, media_type=None):
+        self.store.remove_history(url, media_type)
+        self._reload_library()
 
     def set_pin(self, url, pinned, title=None, media_type=None):
         self.store.set_pin(url, pinned, title, media_type)
-        pins = self.store.pins()
+        self._reload_library()
+        return self.pins
+
+    def publish_library(self):
         with self.lock:
-            self.pins = pins
-            self.last_push = time.monotonic()
-            data = self._full()
-        push_state(data)
-        return pins
+            recent, pins = list(self.recent), list(self.pins)
+        push_library(recent, pins)
 
     def add_error(self, message):
         with self.lock:
@@ -314,6 +336,26 @@ def human_eta(seconds):
     minutes, seconds = divmod(seconds, 60)
     hours, minutes = divmod(minutes, 60)
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+
+def push_library(recent, pins):
+    if not SUPERVISOR_TOKEN:
+        return
+    keys = ("url", "title", "media_type", "status", "player", "finished")
+    slim = [{k: r[k] for k in keys if r.get(k) is not None} for r in recent]
+    pins = [{k: p[k] for k in ("url", "title", "media_type") if p.get(k) is not None} for p in pins]
+    attributes = {"friendly_name": "YT-dlp library", "icon": "mdi:youtube", "recent": slim, "pins": pins}
+    while slim and len(json.dumps(attributes, ensure_ascii=False).encode("utf-8")) > LIBRARY_MAX_BYTES:
+        slim.pop()
+    try:
+        requests.post(
+            f"{HA_API}/states/{HA_LIBRARY}",
+            headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
+            json={"state": len(slim), "attributes": attributes},
+            timeout=5,
+        )
+    except requests.RequestException as e:
+        print("WARNING: could not update %s: %r" % (HA_LIBRARY, e))
 
 
 def push_state(data):
@@ -590,7 +632,13 @@ def keep_sensor_published():
             )
             if r.status_code == 404 or (r.ok and not published):
                 progress.update(force=True)
+                progress.publish_library()
                 published = True
+            elif r.ok:
+                lib = requests.get(f"{HA_API}/states/{HA_LIBRARY}",
+                                   headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"}, timeout=5)
+                if lib.status_code == 404:
+                    progress.publish_library()
         except requests.RequestException:
             pass
         time.sleep(30)
@@ -910,6 +958,17 @@ def pin():
     pins = progress.set_pin(url, bool(pinned), (data.get('title') or '').strip() or None,
                             (data.get('media_type') or '').strip() or None)
     return jsonify({"status": "ok", "url": url, "pinned": bool(pinned), "pins": pins})
+
+
+@app.route('/history/remove', methods=['POST'])
+def history_remove():
+    """Remove a link from the recent list. Body: {"url", "media_type"?}; without media_type all its rows go."""
+    data = request.get_json(silent=True) or {}
+    url = (data.get('url') or '').strip()
+    if not url:
+        return jsonify({"error": "Missing url"}), 400
+    progress.remove_recent(url, (data.get('media_type') or '').strip() or None)
+    return jsonify({"status": "ok", "recent": len(progress.store.recent())})
 
 
 @app.route('/pins')
