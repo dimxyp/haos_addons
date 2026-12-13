@@ -576,9 +576,11 @@ def worker():
 
 def keep_sensor_published():
     # The sensor is not restored by Home Assistant, so recreate it whenever it
-    # is missing (add-on start, HA restart).
+    # is missing (HA restart). On add-on start always publish once, so a sensor
+    # left over from the previous run gets the new state (e.g. ytdlp_version).
     if not SUPERVISOR_TOKEN:
         return
+    published = False
     while True:
         try:
             r = requests.get(
@@ -586,8 +588,9 @@ def keep_sensor_published():
                 headers={"Authorization": f"Bearer {SUPERVISOR_TOKEN}"},
                 timeout=5,
             )
-            if r.status_code == 404:
+            if r.status_code == 404 or (r.ok and not published):
                 progress.update(force=True)
+                published = True
         except requests.RequestException:
             pass
         time.sleep(30)
