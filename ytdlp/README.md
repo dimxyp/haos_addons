@@ -178,6 +178,20 @@ yt_play:
 
 `POST /cancel` drops all queued downloads and stops the running one (status `cancelled`).
 
+### 📌 Pinned links via `POST /pin`
+
+```yaml
+rest_command:
+  yt_dlp_pin:
+    url: "http://192.168.X.X:5903/pin"
+    method: POST
+    content_type: "application/json"
+    payload: '{{ {"url": url, "title": title | default(""), "media_type": media_type | default("")} | to_json }}'
+```
+
+Body: `url` (required), `title`, `media_type`, `pinned` (`true`/`false`; without it the call toggles).
+Pinned links are listed in the sensor's `pins` attribute (newest first, up to 50) and at `GET /pins`.
+
 ### ⚙️ Options
 
 | Option | Default | Description |
@@ -189,8 +203,9 @@ yt_play:
 | `cookies_file` | `/share/ytdlp/cookies.txt` | Netscape cookies.txt from a logged-in browser; used when present (no restart needed). Fixes YouTube's "Sign in to confirm you're not a bot" (see below) |
 
 The sensor also has a `recent` attribute with the last 10 downloads and plays
-(`title`, `url`, `media_type` = `audio`/`video`/`play`, `status`, `message`, `finished`); it is kept in `/data`,
-so it survives restarts. Repeating the same link and action moves the entry to the top.
+(`title`, `url`, `media_type` = `audio`/`video`/`play`, `status`, `message`, `finished`). Recent entries and
+pins are stored in a SQLite database (`/data/ytdlp.db`), so they survive restarts and updates.
+Repeating the same link and action moves the entry to the top.
 
 #### 🍪 YouTube cookies ("Sign in to confirm you're not a bot")
 

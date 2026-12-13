@@ -2,6 +2,7 @@ from flask import Flask, request, jsonify
 import json
 import os
 import shutil
+import sqlite3
 import queue
 import subprocess
 import sys
@@ -55,7 +56,83 @@ HA_STATES_URL = f"{HA_API}/states/{HA_SENSOR}"
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN")
 PUSH_INTERVAL = 1.0
 RECENT_MAX = 10
-RECENT_FILE = "/data/recent.json"
+PINS_MAX = 50
+RECENT_FILE = "/data/recent.json"  # pre-1.3 storage, imported once into the database
+DB_FILE = os.environ.get("YTDLP_DB", "/data/ytdlp.db")
+
+
+class Store:
+    """SQLite storage for the recent list and pinned links (in /data, survives updates)."""
+
+    def __init__(self, path):
+        self.lock = threading.Lock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        with self.lock, self.db:
+            self.db.executescript("""
+                CREATE TABLE IF NOT EXISTS history (
+                    url TEXT NOT NULL, media_type TEXT NOT NULL, title TEXT, status TEXT,
+                    message TEXT, player TEXT, saved_to TEXT, finished TEXT NOT NULL,
+                    PRIMARY KEY (url, media_type));
+                CREATE TABLE IF NOT EXISTS pins (
+                    url TEXT PRIMARY KEY, title TEXT, media_type TEXT, pinned_at TEXT NOT NULL);
+            """)
+        self._import_recent_json()
+
+    def _import_recent_json(self):
+        if not os.path.isfile(RECENT_FILE):
+            return
+        try:
+            with open(RECENT_FILE, encoding="utf-8") as f:
+                entries = json.load(f)
+            for e in reversed(entries):
+                if e.get("url"):
+                    self.add_history(e)
+            os.replace(RECENT_FILE, RECENT_FILE + ".imported")
+        except (OSError, ValueError) as e:
+            print("WARNING: could not import %s: %r" % (RECENT_FILE, e))
+
+    def add_history(self, e):
+        # Same link + action again replaces the old row, so it moves to the top.
+        with self.lock, self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO history (url, media_type, title, status, message, player, saved_to, finished)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (e.get("url"), e.get("media_type"), e.get("title"), e.get("status"), e.get("message"),
+                 e.get("player"), e.get("saved_to"), e.get("finished") or now_iso()))
+            self.db.execute(
+                "DELETE FROM history WHERE rowid NOT IN (SELECT rowid FROM history ORDER BY finished DESC LIMIT ?)",
+                (RECENT_MAX,))
+
+    def recent(self):
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM history ORDER BY finished DESC LIMIT ?", (RECENT_MAX,)).fetchall()
+        return [{k: r[k] for k in r.keys() if r[k] is not None} for r in rows]
+
+    def set_pin(self, url, pinned, title=None, media_type=None):
+        with self.lock, self.db:
+            if pinned:
+                old = self.db.execute("SELECT title, media_type FROM pins WHERE url = ?", (url,)).fetchone()
+                self.db.execute(
+                    "INSERT OR REPLACE INTO pins (url, title, media_type, pinned_at) VALUES (?, ?, ?, "
+                    "COALESCE((SELECT pinned_at FROM pins WHERE url = ?), ?))",
+                    (url, title or (old and old["title"]) or url, media_type or (old and old["media_type"]),
+                     url, now_iso()))
+            else:
+                self.db.execute("DELETE FROM pins WHERE url = ?", (url,))
+
+    def is_pinned(self, url):
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM pins WHERE url = ?", (url,)).fetchone() is not None
+
+    def pins(self):
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM pins ORDER BY pinned_at DESC LIMIT ?", (PINS_MAX,)).fetchall()
+        return [{k: r[k] for k in r.keys() if r[k] is not None} for r in rows]
+
+
+def now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 PORT = int(OPTIONS.get("port", 5903))
 DEFAULT_SUBFOLDER = OPTIONS.get("subfolder", "ytdowns")
@@ -134,16 +211,10 @@ class Progress:
         self.lock = threading.Lock()
         self.last_push = 0.0
         self.data = self._idle()
-        self.recent = self._load_recent()
+        self.store = Store(DB_FILE)
+        self.recent = self.store.recent()
+        self.pins = self.store.pins()
         self.play = _play_idle()
-
-    @staticmethod
-    def _load_recent():
-        try:
-            with open(RECENT_FILE, encoding="utf-8") as f:
-                return json.load(f)[:RECENT_MAX]
-        except (OSError, ValueError):
-            return []
 
     @staticmethod
     def _idle():
@@ -173,7 +244,8 @@ class Progress:
 
     def _full(self):
         return dict(self.data, errors=list(self.data["errors"]),
-                    recent=[dict(r) for r in self.recent], play=dict(self.play))
+                    recent=[dict(r) for r in self.recent], pins=[dict(p) for p in self.pins],
+                    play=dict(self.play))
 
     def snapshot(self):
         with self.lock:
@@ -197,17 +269,24 @@ class Progress:
         push_state(data)
 
     def add_recent(self, entry):
-        # Same link + action again moves the old entry to the top.
-        with self.lock:
-            others = [r for r in self.recent
-                      if not (r.get("url") == entry.get("url") and r.get("media_type") == entry.get("media_type"))]
-            self.recent = ([entry] + others)[:RECENT_MAX]
-            recent = list(self.recent)
         try:
-            with open(RECENT_FILE, "w", encoding="utf-8") as f:
-                json.dump(recent, f, ensure_ascii=False)
-        except OSError as e:
-            print("WARNING: could not save recent list: %r" % e)
+            self.store.add_history(entry)
+            recent = self.store.recent()
+        except sqlite3.Error as e:
+            print("WARNING: could not save recent entry: %r" % e)
+            return
+        with self.lock:
+            self.recent = recent
+
+    def set_pin(self, url, pinned, title=None, media_type=None):
+        self.store.set_pin(url, pinned, title, media_type)
+        pins = self.store.pins()
+        with self.lock:
+            self.pins = pins
+            self.last_push = time.monotonic()
+            data = self._full()
+        push_state(data)
+        return pins
 
     def add_error(self, message):
         with self.lock:
@@ -628,6 +707,28 @@ def play():
     progress.update(force=True)
     print("Playing %s on %s" % (s["title"], entity_id))
     return jsonify({"status": "playing", "title": s["title"], "player": player})
+
+
+@app.route('/pin', methods=['POST'])
+def pin():
+    """Pin or unpin a link. Body: {"url", "title"?, "media_type"?, "pinned"?}; without "pinned" it toggles."""
+    data = request.get_json(silent=True) or {}
+    url = (data.get('url') or '').strip()
+    if not url:
+        return jsonify({"error": "Missing url"}), 400
+    pinned = data.get('pinned')
+    if isinstance(pinned, str):
+        pinned = pinned.strip().lower() in ('1', 'true', 'yes', 'on')
+    if pinned is None:
+        pinned = not progress.store.is_pinned(url)
+    pins = progress.set_pin(url, bool(pinned), (data.get('title') or '').strip() or None,
+                            (data.get('media_type') or '').strip() or None)
+    return jsonify({"status": "ok", "url": url, "pinned": bool(pinned), "pins": pins})
+
+
+@app.route('/pins')
+def pins():
+    return jsonify(progress.store.pins())
 
 
 @app.route('/cancel', methods=['POST'])
