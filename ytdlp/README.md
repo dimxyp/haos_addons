@@ -199,7 +199,7 @@ Pinned links are listed in the sensor's `pins` attribute (newest first, up to 50
 | `port` | `5903` | HTTP port of the API |
 | `subfolder` | `ytdowns` | Folder under `/media` for downloads (`?subfolder=` overrides it per request) |
 | `video_quality` | `best` | Max video height: `best`, `2160`, `1440`, `1080`, `720`, `480` (`"quality"` in the request body overrides it) |
-| `update_ytdlp_on_start` | `true` | Upgrade yt-dlp on every start, so YouTube changes don't break downloads |
+| `update_ytdlp_on_start` | `true` | Upgrade yt-dlp on every start, so YouTube changes don't break downloads. The installed version is in the sensor's `ytdlp_version` attribute, so an automation can restart the add-on when a new [yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases) appears |
 | `cookies_file` | `/share/ytdlp/cookies.txt` | Netscape cookies.txt from a logged-in browser; used when present (no restart needed). Fixes YouTube's "Sign in to confirm you're not a bot" (see below) |
 
 The sensor also has a `recent` attribute with the last 10 downloads and plays

@@ -245,7 +245,7 @@ class Progress:
     def _full(self):
         return dict(self.data, errors=list(self.data["errors"]),
                     recent=[dict(r) for r in self.recent], pins=[dict(p) for p in self.pins],
-                    play=dict(self.play))
+                    play=dict(self.play), ytdlp_version=ytdlp_version)
 
     def snapshot(self):
         with self.lock:
