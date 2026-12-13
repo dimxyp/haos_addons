@@ -201,6 +201,19 @@ Pinned links are listed in the `pins` attribute of `sensor.ytdlp_library` (newes
 `POST /history/remove` with `{"url", "media_type"?}` removes a link from the recent list
 (without `media_type` every entry of that link goes).
 
+### 📱 Phone player API (aamusic app)
+
+Used by the [aamusic](https://github.com/dimxyp/aaradio/tree/main/aamusic) Android / Android Auto app,
+which reaches the add-on over the home LAN or a VPN:
+
+| Endpoint | Description |
+|----------|-------------|
+| `GET /library` | `{"pins": [...], "recent": [...]}` (newest first) |
+| `POST /expand` | Body `{"url", "record"?, "player"?}` → `{"title", "tracks": [{"id", "title", "duration", "thumbnail"}]}` for a video or a playlist (up to 200 tracks). With `"record": true` the link is added to the recent list as played on `player` (default `Phone`) |
+| `GET /stream/<video id>` | The audio of one video (m4a when available). The add-on resolves it (cached for 3 hours) and relays it with `Range` support, because YouTube stream URLs only work from the IP that resolved them |
+
+The ports are unauthenticated: keep them on the trusted LAN/VPN, never forward them to the Internet.
+
 ### ⚙️ Options
 
 | Option | Default | Description |

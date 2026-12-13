@@ -1,6 +1,7 @@
-from flask import Flask, request, jsonify
+from flask import Flask, Response, request, jsonify
 import json
 import os
+import re
 import shutil
 import sqlite3
 import queue
@@ -682,11 +683,14 @@ def list_entries(url):
     return info.get('title'), urls
 
 
+AUDIO_FORMAT = 'bestaudio[ext=m4a]/bestaudio/best'
+
+
 def extract_stream(url):
     """Resolve one YouTube video URL to a direct audio stream (url, ext, title, thumbnail, duration)."""
     ydl_opts = ydl_base_opts()
     # m4a first: Cast/Sonos players handle audio/mp4 better than webm/opus.
-    ydl_opts['format'] = 'bestaudio[ext=m4a]/bestaudio/best'
+    ydl_opts['format'] = AUDIO_FORMAT
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
@@ -699,7 +703,10 @@ def extract_stream(url):
         if not entries:
             raise StreamError("No video found at URL (empty playlist/channel)")
         info = entries[0]
+    return stream_from_info(info)
 
+
+def stream_from_info(info):
     fmt = info
     if 'url' not in info and info.get('requested_formats'):
         fmt = info['requested_formats'][0]
@@ -941,6 +948,157 @@ def play_next():
         return jsonify({"status": "error", "error": err}), 409
     threading.Thread(target=play_queue.watch, args=(gen,), daemon=True).start()
     return jsonify({"status": "playing", "title": s["title"]})
+
+
+# ---------------------------------------------------------------- phone player (aamusic app)
+# The phone cannot use the googlevideo URLs itself (they are bound to the IP that
+# resolved them), so it plays /stream/<video id>, which the add-on resolves once
+# (cached) and relays with Range support for seeking.
+VIDEO_ID_RE = re.compile(r'^[A-Za-z0-9_-]{11}$')
+STREAM_TTL = 3 * 3600
+STREAM_CACHE_MAX = 300
+_streams = {}
+_streams_lock = threading.Lock()
+_resolve_locks = {}
+STREAM_MIME = {"m4a": "audio/mp4", "mp4": "audio/mp4", "webm": "audio/webm", "mp3": "audio/mpeg"}
+
+
+def video_url(video_id):
+    return 'https://www.youtube.com/watch?v=' + video_id
+
+
+def thumbnail_url(video_id):
+    return f'https://i.ytimg.com/vi/{video_id}/hqdefault.jpg'
+
+
+def remember_stream(video_id, s):
+    with _streams_lock:
+        _streams[video_id] = (s, time.monotonic() + STREAM_TTL)
+        if len(_streams) > STREAM_CACHE_MAX:
+            for vid in sorted(_streams, key=lambda v: _streams[v][1])[:len(_streams) - STREAM_CACHE_MAX]:
+                _streams.pop(vid, None)
+                _resolve_locks.pop(vid, None)
+
+
+def cached_stream(video_id, fresh=False):
+    with _streams_lock:
+        hit = _streams.get(video_id)
+        if hit and not fresh and hit[1] > time.monotonic():
+            return hit[0]
+        lock = _resolve_locks.setdefault(video_id, threading.Lock())
+    with lock:
+        with _streams_lock:
+            hit = _streams.get(video_id)
+            if hit and not fresh and hit[1] > time.monotonic():
+                return hit[0]
+        s = extract_stream(video_url(video_id))
+        remember_stream(video_id, s)
+        return s
+
+
+@app.route('/stream/<video_id>')
+def stream_video(video_id):
+    """Relay the audio of one YouTube video (Range requests pass through)."""
+    if not VIDEO_ID_RE.match(video_id):
+        return jsonify({"error": "invalid video id"}), 404
+    upstream = None
+    for attempt in (0, 1):
+        try:
+            s = cached_stream(video_id, fresh=attempt == 1)
+        except StreamError as e:
+            return jsonify({"error": str(e)}), 502
+        headers = dict(s.get("http_headers") or {})
+        if request.headers.get('Range'):
+            headers['Range'] = request.headers['Range']
+        try:
+            upstream = requests.get(s["stream_url"], headers=headers, stream=True, timeout=(10, 30))
+        except requests.RequestException as e:
+            if attempt:
+                return jsonify({"error": str(e)}), 502
+            continue
+        # An expired or IP-changed URL answers 403: resolve again once.
+        if upstream.status_code in (403, 404, 410) and attempt == 0:
+            upstream.close()
+            continue
+        break
+    if upstream is None or upstream.status_code >= 400:
+        code = upstream.status_code if upstream is not None else 502
+        if upstream is not None:
+            upstream.close()
+        return jsonify({"error": f"YouTube answered {code}"}), 502
+    out = {k: upstream.headers[k] for k in ('Content-Length', 'Content-Range') if k in upstream.headers}
+    out['Accept-Ranges'] = 'bytes'
+    out['Content-Type'] = STREAM_MIME.get(s.get("ext")) or upstream.headers.get('Content-Type') or 'audio/mp4'
+
+    def relay():
+        try:
+            for chunk in upstream.iter_content(64 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            upstream.close()
+
+    return Response(relay(), status=upstream.status_code, headers=out, direct_passthrough=True)
+
+
+def track_of(entry):
+    vid = entry.get('id')
+    return {"id": vid, "title": entry.get('title') or vid, "duration": entry.get('duration'),
+            "thumbnail": thumbnail_url(vid)}
+
+
+@app.route('/expand', methods=['POST'])
+def expand():
+    """Link (video or playlist) -> tracks playable at /stream/<id>.
+
+    Body: {"url", "record"?: bool, "player"?: name}; with "record" the link goes to the recent list.
+    """
+    data = request.get_json(silent=True) or {}
+    url = (data.get('url') or '').strip()
+    if not url:
+        return jsonify({"error": "Missing url"}), 400
+    opts = ydl_base_opts()
+    opts.update({'extract_flat': 'in_playlist', 'playlistend': PLAYLIST_MAX, 'format': AUDIO_FORMAT})
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as e:
+        print("ERROR expanding %s: %r" % (url, e))
+        return jsonify({"error": str(e).replace("ERROR: ", "", 1)}), 502
+    title = info.get('title')
+    tracks = []
+    if info.get('_type') == 'playlist' or 'entries' in info:
+        for e in info.get('entries') or []:
+            if e and VIDEO_ID_RE.match(str(e.get('id') or '')) and \
+                    (e.get('title') or '') not in ('[Private video]', '[Deleted video]'):
+                tracks.append(track_of(e))
+    elif VIDEO_ID_RE.match(str(info.get('id') or '')):
+        # A single video is fully resolved here, so its stream is ready for /stream.
+        try:
+            remember_stream(info['id'], stream_from_info(info))
+        except StreamError:
+            pass
+        tracks.append(track_of(info))
+    if not tracks:
+        return jsonify({"error": "No playable video at this link"}), 404
+    if data.get('record'):
+        player = (data.get('player') or 'Phone').strip()
+        progress.add_recent({
+            "title": title or tracks[0]["title"] or url,
+            "url": url,
+            "media_type": "play",
+            "player": player,
+            "status": "finished",
+            "message": f"Played on {player}" + (f" ({len(tracks)} tracks)" if len(tracks) > 1 else ""),
+            "finished": now_iso(),
+        })
+    return jsonify({"url": url, "title": title, "tracks": tracks})
+
+
+@app.route('/library')
+def library():
+    """Pins and the recent list (newest first), for the phone app."""
+    return jsonify({"pins": progress.store.pins(), "recent": progress.store.recent()})
 
 
 @app.route('/pin', methods=['POST'])
