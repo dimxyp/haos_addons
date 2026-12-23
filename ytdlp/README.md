@@ -149,6 +149,8 @@ starts the next one when the player finishes the current one; unavailable videos
 Stopping the player (or playing something else on it) ends the playlist.
 `POST /play/next` skips to the next track, `{"step": -1}` goes back one.
 
+`entity_id` can also be a list (or comma-separated) to play on several speakers at once: the stream is resolved once and sent to all of them, and playlists follow the first one.
+
 ```yaml
 rest_command:
   yt_dlp_play:

@@ -209,7 +209,7 @@ def ydl_base_opts():
 
 
 def _play_idle():
-    return {"status": "idle", "entity_id": None, "player": None, "title": None,
+    return {"status": "idle", "entity_id": None, "entity_ids": [], "player": None, "title": None,
             "thumbnail": None, "url": None, "message": None, "time": None}
 
 
@@ -738,10 +738,10 @@ def friendly_name(entity_id):
     return entity_id
 
 
-def play_on(entity_id, s):
+def play_on(entity_ids, s):
     content_type = "audio/mp4" if s["ext"] in ("m4a", "mp4") else "audio/webm" if s["ext"] == "webm" else "music"
     payload = {
-        "entity_id": entity_id,
+        "entity_id": list(entity_ids),
         "media_content_id": s["stream_url"],
         "media_content_type": content_type,
         "extra": {"title": s["title"], "thumb": s["thumbnail"],
@@ -755,28 +755,30 @@ def play_on(entity_id, s):
 
 
 class PlayQueue:
-    """Plays a playlist on one media_player, one video at a time.
+    """Plays a playlist on one or more media_players, one video at a time.
 
     Players get a single stream URL per track, so a watcher thread follows the
-    player and starts the next track when the current one ends. A stop/pause by
-    the user (player idle well before the track's end) or another source taking
-    over the player ends the queue.
+    first player and starts the next track (on all of them) when the current one
+    ends. A stop/pause by the user (player idle well before the track's end) or
+    another source taking over the first player ends the queue.
     """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.gen = 0
         self.entity_id = None
+        self.entity_ids = []
         self.player = None
         self.playlist = None
         self.urls = []
         self.index = -1
         self.current = None
 
-    def start(self, entity_id, player, playlist, urls):
+    def start(self, entity_ids, player, playlist, urls):
         with self.lock:
             self.gen += 1
-            self.entity_id, self.player, self.playlist, self.urls = entity_id, player, playlist, urls
+            self.entity_ids, self.entity_id = list(entity_ids), entity_ids[0]
+            self.player, self.playlist, self.urls = player, playlist, urls
             self.index = -1
             self.current = None
             return self.gen
@@ -810,7 +812,7 @@ class PlayQueue:
             with self.lock:
                 if gen != self.gen:
                     return None, "Superseded"
-            err = play_on(self.entity_id, s)
+            err = play_on(self.entity_ids, s)
             if err:
                 return None, err
             with self.lock:
@@ -880,23 +882,32 @@ play_queue = PlayQueue()
 def play():
     """Resolve a YouTube URL (video or playlist) and play it on a Home Assistant media_player.
 
-    Body: {"url": "<youtube url>", "entity_id": "media_player.x", "player_name"?}
+    Body: {"url": "<youtube url>", "entity_id": "media_player.x" | ["media_player.x", ...] | "a,b",
+    "player_name"?}. With several players the stream is resolved once and sent to all of them.
     Playlists play track by track; progress/result is in the `play` attribute of the sensor.
     """
     data = request.get_json(silent=True) or {}
     url = (data.get('url') or data.get('download_url') or '').strip()
-    entity_id = (data.get('entity_id') or data.get('player') or '').strip()
-    if not url or not entity_id.startswith('media_player.'):
+    raw = data.get('entity_id') or data.get('player') or ''
+    if isinstance(raw, str):
+        raw = raw.replace(';', ',').split(',')
+    entity_ids = []
+    for e in raw:
+        e = str(e).strip()
+        if e.startswith('media_player.') and e not in entity_ids:
+            entity_ids.append(e)
+    if not url or not entity_ids:
         return jsonify({"error": "Missing url or entity_id (media_player.*)"}), 400
     if not SUPERVISOR_TOKEN:
         return jsonify({"error": "Home Assistant API not available (homeassistant_api: true)"}), 500
 
     # "player_name" lets HA show the speaker the user picked (e.g. OfficeRadio) when the
     # stream is actually sent to another player (the MPD feeding it).
-    player = (data.get('player_name') or '').strip() or friendly_name(entity_id)
+    entity_id = entity_ids[0]
+    player = (data.get('player_name') or '').strip() or " + ".join(friendly_name(e) for e in entity_ids)
     play_queue.stop()
-    progress.set_play(status="resolving", entity_id=entity_id, player=player, url=url, title=None,
-                      thumbnail=None, index=None, count=None, playlist=None,
+    progress.set_play(status="resolving", entity_id=entity_id, entity_ids=entity_ids, player=player, url=url,
+                      title=None, thumbnail=None, index=None, count=None, playlist=None,
                       message=f"Finding stream for {player}...")
     try:
         playlist, urls = list_entries(url)
@@ -904,7 +915,7 @@ def play():
         progress.set_play(status="error", message=str(e))
         return jsonify({"status": "error", "error": str(e)}), 500
 
-    gen = play_queue.start(entity_id, player, playlist, urls)
+    gen = play_queue.start(entity_ids, player, playlist, urls)
     s, err = play_queue.advance(gen)
     if not s:
         progress.set_play(status="error", message=err)
