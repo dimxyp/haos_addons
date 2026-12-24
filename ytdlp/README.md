@@ -225,6 +225,7 @@ The ports are unauthenticated: keep them on the trusted LAN/VPN, never forward t
 | `video_quality` | `best` | Max video height: `best`, `2160`, `1440`, `1080`, `720`, `480` (`"quality"` in the request body overrides it) |
 | `update_ytdlp_on_start` | `true` | Upgrade yt-dlp on every start, so YouTube changes don't break downloads. The installed version is in the sensor's `ytdlp_version` attribute, so an automation can restart the add-on when a new [yt-dlp release](https://github.com/yt-dlp/yt-dlp/releases) appears |
 | `cookies_file` | `/share/ytdlp/cookies.txt` | Netscape cookies.txt from a logged-in browser; used when present (no restart needed). Fixes YouTube's "Sign in to confirm you're not a bot" (see below) |
+| `speaker_latency` | `[]` | Extra audio delay of a speaker, as `media_player.x=0.3` (seconds). Used only when the same stream plays on several speakers, to line them up by ear: Cast speakers report their position in the stream, not when the sound comes out, and older models sound later |
 
 `sensor.ytdlp_library` holds the recent list and the pins. Its state is the number of recent
 entries and its `recent` attribute lists the last 50 downloads and plays (`title`, `url`,

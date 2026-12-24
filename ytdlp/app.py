@@ -770,7 +770,26 @@ def _position(st):
     return pos
 
 
-SYNC_TOLERANCE = 0.25
+SYNC_TOLERANCE = 0.1
+
+
+def _speaker_latency():
+    """Extra audio delay per speaker from the `speaker_latency` option ("media_player.x=0.3").
+
+    Cast devices report where they are in the stream, not when it leaves the speaker; older
+    models (e.g. Google Home Mini) sound later than newer ones, so this is tuned by ear.
+    """
+    out = {}
+    for item in OPTIONS.get("speaker_latency") or []:
+        name, _, value = str(item).partition("=")
+        try:
+            out[name.strip()] = float(value.strip())
+        except ValueError:
+            print("WARNING: bad speaker_latency entry %r (use media_player.x=0.3)" % item)
+    return out
+
+
+SPEAKER_LATENCY = _speaker_latency()
 
 
 def sync_players(queue, gen, entity_ids, rounds=2):
@@ -805,6 +824,8 @@ def sync_players(queue, gen, entity_ids, rounds=2):
         if any(p is None for p in pos.values()):
             print("Sync: players report no position, cannot align")
             return
+        # What is audible now: reported position minus the speaker's own output delay.
+        pos = {e: p - SPEAKER_LATENCY.get(e, 0.0) for e, p in pos.items()}
         slowest = min(pos.values())
         ahead = {e: p - slowest for e, p in pos.items() if p - slowest > SYNC_TOLERANCE}
         print("Sync: positions %s" % ", ".join("%s=%.2f" % (e.split(".", 1)[1], p) for e, p in pos.items()))
