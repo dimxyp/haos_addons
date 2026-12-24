@@ -1,4 +1,5 @@
 from flask import Flask, Response, request, jsonify
+import datetime
 import json
 import os
 import re
@@ -754,6 +755,79 @@ def play_on(entity_ids, s):
         return f"play_media failed: {e}"
 
 
+def _position(st):
+    """Current playback position of a player state, extrapolated from media_position_updated_at."""
+    a = st.get("attributes") or {}
+    pos, at = a.get("media_position"), a.get("media_position_updated_at")
+    if pos is None:
+        return None
+    if st.get("state") == "playing" and at:
+        try:
+            ts = datetime.datetime.fromisoformat(at.replace("Z", "+00:00"))
+            pos += (datetime.datetime.now(datetime.timezone.utc) - ts).total_seconds()
+        except ValueError:
+            pass
+    return pos
+
+
+SYNC_TOLERANCE = 0.25
+
+
+def sync_players(queue, gen, entity_ids, rounds=2):
+    """Line up several speakers playing the same stream.
+
+    Each Cast device buffers and starts on its own, so they drift apart by up to a few
+    seconds. Once all of them play, the ones ahead are paused for exactly their lead,
+    so they resume in step with the slowest one (no seek, so nothing re-buffers).
+    """
+    deadline = time.monotonic() + 30
+    for _ in range(rounds):
+        states = {}
+        while time.monotonic() < deadline:
+            if gen != queue.gen:
+                return
+            try:
+                states = {e: ha_request("GET", f"states/{e}").json() for e in entity_ids}
+            except (requests.RequestException, ValueError):
+                states = {}
+            if states and all(s.get("state") == "playing" for s in states.values()):
+                break
+            time.sleep(1)
+        else:
+            print("Sync: not all of %s started playing" % ", ".join(entity_ids))
+            return
+        # Let positions settle after the start, then measure.
+        time.sleep(2)
+        try:
+            pos = {e: _position(ha_request("GET", f"states/{e}").json()) for e in entity_ids}
+        except (requests.RequestException, ValueError):
+            return
+        if any(p is None for p in pos.values()):
+            print("Sync: players report no position, cannot align")
+            return
+        slowest = min(pos.values())
+        ahead = {e: p - slowest for e, p in pos.items() if p - slowest > SYNC_TOLERANCE}
+        print("Sync: positions %s" % ", ".join("%s=%.2f" % (e.split(".", 1)[1], p) for e, p in pos.items()))
+        if not ahead:
+            return
+
+        def hold(e, lead):
+            try:
+                t0 = time.monotonic()
+                ha_request("POST", "services/media_player/media_pause", json={"entity_id": e})
+                time.sleep(max(0.0, lead - (time.monotonic() - t0)))
+                ha_request("POST", "services/media_player/media_play", json={"entity_id": e})
+            except requests.RequestException as ex:
+                print("Sync: %s: %r" % (e, ex))
+
+        threads = [threading.Thread(target=hold, args=(e, lead)) for e, lead in ahead.items()]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        deadline = time.monotonic() + 15
+
+
 class PlayQueue:
     """Plays a playlist on one or more media_players, one video at a time.
 
@@ -821,6 +895,8 @@ class PlayQueue:
                               index=index + 1, count=count, playlist=self.playlist,
                               message=f"Playing on {self.player}")
             print("Playing %s (%d/%d) on %s" % (s["title"], index + 1, count, self.entity_id))
+            if len(self.entity_ids) > 1:
+                threading.Thread(target=sync_players, args=(self, gen, list(self.entity_ids)), daemon=True).start()
             return s, None
         return None, err
 

@@ -149,7 +149,7 @@ starts the next one when the player finishes the current one; unavailable videos
 Stopping the player (or playing something else on it) ends the playlist.
 `POST /play/next` skips to the next track, `{"step": -1}` goes back one.
 
-`entity_id` can also be a list (or comma-separated) to play on several speakers at once: the stream is resolved once and sent to all of them, and playlists follow the first one.
+`entity_id` can also be a list (or comma-separated) to play on several speakers at once: the stream is resolved once and sent to all of them, and playlists follow the first one. Cast speakers start a few hundred ms to seconds apart, so once all of them play the add-on pauses the ones ahead for exactly their lead (twice, using `media_position`) to line them up; for perfect sync use a Google Home speaker group (its `media_player`) instead.
 
 ```yaml
 rest_command:
